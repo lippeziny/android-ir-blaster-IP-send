@@ -1,96 +1,128 @@
-name: Build APK
-
-# Motivo dos erros de compilação que você vinha tendo (diagnóstico):
-#
-# 1) Este projeto NÃO usa "qualquer" Flutter — ele traz o próprio Flutter
-#    fixado como git submodule na pasta `.flutter` (veja `.gitmodules`).
-#    Se o workflow do GitHub Actions faz um checkout normal (sem
-#    "submodules: recursive") e depois instala uma versão qualquer do
-#    Flutter (ex: action `subosito/flutter-action` com "stable"), você
-#    acaba compilando com um Flutter/Dart DIFERENTE do que o projeto foi
-#    escrito para usar — e é exatamente esse descompasso de versão que
-#    costuma gerar os erros de dependência que você via.
-#
-# 2) CONFIRMADO NO LOG (05/09): mesmo trazendo o submodule certo, o
-#    "actions/checkout" faz um clone RASO (--depth=1) por padrão — e isso
-#    vale pro submodule também. O Flutter descobre a própria versão
-#    rodando `git describe` dentro da pasta `.flutter`; sem histórico/tags
-#    (por causa do clone raso), ele não acha nenhuma tag e assume
-#    "0.0.0-unknown". Com isso, o `pub get` acha que o SDK é a versão
-#    0.0.0 e rejeita pacotes como o `url_launcher` que exigem Flutter
-#    >=3.27.0 — foi exatamente esse o erro do seu último log. A correção
-#    é usar "fetch-depth: 0" no checkout (histórico completo, com tags).
-#
-# 3) O projeto usa Android Gradle Plugin 8.13.1 (veja android/settings.gradle)
-#    com compileSdk 36. Isso precisa de um JDK moderno (17 ou 21) para
-#    RODAR o Gradle, mesmo o app compilando o bytecode para Java 11
-#    (compileOptions). JDK 11 no runner do Actions pode falhar aqui.
-#
-# 4) CONFIRMADO NO LOG (05/09, build seguinte): "No file or variants found
-#    for asset: assets/db/irblaster.sqlite". Esse arquivo .sqlite é
-#    intencionalmente ignorado no .gitignore — ele é GERADO a partir de
-#    assets/db_src/irblaster.sql pelo script tools/build_ir_db.py.
-#    Esse passo nunca rodava no CI, então o asset declarado no
-#    pubspec.yaml nunca existia. Este workflow roda esse script antes do
-#    build (só usa a biblioteca padrão do Python, sem instalar nada).
-#
-# Este workflow resolve os quatro pontos. O checkout fica um pouco mais
-# lento (baixa o histórico do Flutter inteiro), mas é o preço de usar
-# exatamente o Flutter que o projeto pede.
+name: Build IR Blaster APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
-    paths-ignore:
-      - '**.md'
+    branches: [main, master]
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-ir-blaster-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FLUTTER_ROOT: ${{ github.workspace }}/.flutter
     steps:
-      - name: Checkout (com o submodule do Flutter, histórico completo)
-        uses: actions/checkout@v4
+      - name: Checkout source (Flutter submodule included)
+        uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Configurar JDK 21
-        uses: actions/setup-java@v4
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Cache do Gradle
-        uses: actions/cache@v4
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*') }}
-          restore-keys: |
-            gradle-${{ runner.os }}-
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
-      - name: Colocar o Flutter do submodule no PATH
-        run: echo "${{ github.workspace }}/.flutter/bin" >> "$GITHUB_PATH"
+      - name: Configure signing
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p android/app
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android/app/keystore.jks
+            cat > android/app/key.properties <<EOF
+          storePassword=$STORE_PASS
+          keyPassword=$KEY_PASS
+          keyAlias=$KEY_ALIAS
+          storeFile=keystore.jks
+          EOF
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            rm -f android/app/key.properties
+            echo "Keystore secrets not set: Flutter release APK will be unsigned."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Gerar assets/db/irblaster.sqlite (a partir do .sql versionado)
-        run: python3 tools/build_ir_db.py
+      - name: Generate IR database and build APK
+        run: |
+          set -euo pipefail
+          export PATH="$FLUTTER_ROOT/bin:$PATH"
+          flutter config --no-analytics >/dev/null || true
+          pub_version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -1 | tr -d '[:space:]')
+          flutter_version_name="${pub_version%%+*}"
+          flutter_version_code="${pub_version##*+}"
+          [ "$flutter_version_code" != "$pub_version" ] || flutter_version_code=1
+          cat > android/local.properties <<EOF
+          sdk.dir=$ANDROID_HOME
+          flutter.sdk=$FLUTTER_ROOT
+          flutter.buildMode=release
+          flutter.versionName=$flutter_version_name
+          flutter.versionCode=$flutter_version_code
+          EOF
+          if [ -f tools/build_ir_db.py ]; then
+            python3 tools/build_ir_db.py
+          fi
+          flutter pub get
+          flutter build apk --release --no-tree-shake-icons
 
-      - name: Verificar versão do Flutter usada
-        run: flutter --version
+      - name: Stage APK
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -1 | tr -d '[:space:]')
+          version="${version%%+*}"
+          version="${version:-3.4.1}"
+          if [ "$MODE" = release ]; then
+            out="dist/ir-blaster-v${version}.apk"
+          else
+            out="dist/ir-blaster-v${version}-unsigned.apk"
+          fi
+          cp build/app/outputs/flutter-apk/app-release.apk "$out"
+          if [ "$MODE" = release ]; then
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -1)
+            "$APKSIGNER" verify --print-certs "$out"
+          fi
+          ls -lh dist/
 
-      - name: flutter pub get
-        run: flutter pub get
-
-      - name: flutter analyze (não falha o build, só avisa)
-        run: flutter analyze || true
-
-      - name: Build APK (release)
-        run: flutter build apk --release --no-tree-shake-icons
-      - name: Publicar o APK como artefato do workflow
-        uses: actions/upload-artifact@v4
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: app-release-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: ir-blaster-apk
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish APK to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || 'apk-latest' }}
+          prerelease: ${{ github.event_name != 'release' }}
+          make_latest: false
+          files: dist/*.apk
+          fail_on_unmatched_files: true
+          body: |
+            APK Android do IR Blaster gerado automaticamente (`${{ steps.signing.outputs.mode }}` signed).
+            Commit: `${{ github.sha }}` · Build: `#${{ github.run_number }}`
